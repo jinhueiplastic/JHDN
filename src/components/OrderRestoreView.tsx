@@ -331,7 +331,7 @@ function RestorePanel({
       {notice && <p className="rounded-md bg-green-50 px-4 py-3 text-sm text-green-800">{notice}</p>}
       {loading && <p className="text-neutral-400">載入中…</p>}
 
-      {!query && <RecentChanges date={dateInput || localToday()} onOpen={openOrder} />}
+      {!query && <RecentChanges date={dateInput || localToday()} adminName={adminName} onOpen={openOrder} />}
 
       {query && (
         <button
@@ -448,15 +448,77 @@ function RestorePanel({
 // Orders changed on `date` (by when the change happened), latest first,
 // one row per order. Skips the system's automatic creation of each day's
 // blank orders, which would otherwise fill the list.
+// One bulk change = rows written by the same statement: same device, same
+// exact timestamp (Postgres stamps a whole statement with one now()).
+const BATCH_MIN = 5;
+
+interface Batch {
+  key: string;
+  changedAt: string;
+  device: string;
+  ids: number[];
+  orderDates: string[];
+  summary: string[];
+}
+
+function summarizeBatch(entries: HistoryEntry[]): string[] {
+  const byField = new Map<string, Set<string>>();
+  for (const e of entries) {
+    for (const f of Object.keys(FIELD_LABEL)) {
+      const before = e.old_row?.[f] ?? null;
+      const after = e.new_row?.[f] ?? null;
+      if (JSON.stringify(before) === JSON.stringify(after)) continue;
+      if (!byField.has(f)) byField.set(f, new Set());
+      byField.get(f)!.add(formatValue(f, after));
+    }
+  }
+  return [...byField.entries()].map(([f, values]) => {
+    const list = [...values];
+    const shown = list.slice(0, 3).join("、") + (list.length > 3 ? " 等" : "");
+    return `${FIELD_LABEL[f]} → ${shown}`;
+  });
+}
+
+function findBatches(entries: HistoryEntry[]): Batch[] {
+  const groups = new Map<string, HistoryEntry[]>();
+  for (const e of entries) {
+    if (e.op !== "UPDATE") continue;
+    const key = `${e.device ?? ""}|${e.changed_at}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(e);
+  }
+  const batches: Batch[] = [];
+  for (const [key, list] of groups) {
+    if (list.length < BATCH_MIN) continue;
+    batches.push({
+      key,
+      changedAt: list[0].changed_at,
+      device: list[0].device ?? "未知",
+      ids: list.map((e) => e.id),
+      orderDates: [...new Set(list.map((e) => e.order_date))].sort(),
+      summary: summarizeBatch(list),
+    });
+  }
+  return batches.sort((a, b) => b.changedAt.localeCompare(a.changedAt));
+}
+
+const PAGE = 1000;
+
 function RecentChanges({
   date,
+  adminName,
   onOpen,
 }: {
   date: string;
+  adminName: string;
   onOpen: (date: string, no: number) => void;
 }) {
   const [rows, setRows] = useState<HistoryEntry[] | null>(null);
+  const [batches, setBatches] = useState<Batch[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [restoring, setRestoring] = useState<Batch | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -465,23 +527,30 @@ function RecentChanges({
       setError(null);
       const start = new Date(`${date}T00:00:00`).toISOString();
       const end = new Date(`${shiftDate(date, 1)}T00:00:00`).toISOString();
-      const { data, error } = await adminSupabase
-        .from(HISTORY_TABLE)
-        .select("*")
-        .gte("changed_at", start)
-        .lt("changed_at", end)
-        .neq("device", "系統")
-        .order("changed_at", { ascending: false })
-        .order("id", { ascending: false })
-        .limit(1000);
-      if (cancelled) return;
-      if (error) {
-        setError(error.message);
-        return;
+      // A busy day with bulk changes can pass 1000 rows: page through.
+      const all: HistoryEntry[] = [];
+      for (let from = 0; from < 20 * PAGE; from += PAGE) {
+        const { data, error } = await adminSupabase
+          .from(HISTORY_TABLE)
+          .select("*")
+          .gte("changed_at", start)
+          .lt("changed_at", end)
+          .neq("device", "系統")
+          .order("changed_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, from + PAGE - 1);
+        if (cancelled) return;
+        if (error) {
+          setError(error.message);
+          return;
+        }
+        all.push(...(data as HistoryEntry[]));
+        if (data.length < PAGE) break;
       }
+      setBatches(findBatches(all));
       const seen = new Set<string>();
       const latest: HistoryEntry[] = [];
-      for (const entry of data as HistoryEntry[]) {
+      for (const entry of all) {
         const key = `${entry.order_date}#${entry.order_number}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -492,9 +561,66 @@ function RecentChanges({
     return () => {
       cancelled = true;
     };
-  }, [date]);
+  }, [date, reloadKey]);
 
   return (
+    <>
+    {notice && <p className="rounded-md bg-green-50 px-4 py-3 text-sm text-green-800">{notice}</p>}
+    {batches.length > 0 && (
+      <section className="flex flex-col gap-3">
+        <h2 className="flex items-center gap-2 text-lg font-semibold">
+          {formatMinguoSlash(date)} 的批次修改
+          <span className="text-sm font-normal text-neutral-500">（{batches.length} 次）</span>
+          <InfoTip label="批次修改說明">
+            <span className="block">・同一台電腦一次改了 {BATCH_MIN} 張以上的單，就會列在這裡。</span>
+            <span className="block">・「復原這批」只改回那次動到的欄位，而且只改還是那次設定值的單；之後有人手動改過的不會動。</span>
+            <span className="block">・同一張單被連續批次改了好幾次，請從最上面（最新的）開始復原。</span>
+            <span className="block">・復原也會留紀錄，萬一錯了可以再復原回來。</span>
+          </InfoTip>
+        </h2>
+        <ul className="divide-y divide-orange-100 rounded-xl border border-orange-200 bg-orange-50">
+          {batches.map((b) => (
+            <li key={b.key} className="flex flex-wrap items-center gap-4 px-5 py-3">
+              <span className="w-32 text-sm">
+                <span className="block font-medium">{formatTime(b.changedAt).split(" ")[1]}</span>
+                <span className="block text-neutral-600">{b.device}</span>
+              </span>
+              <span className="min-w-0 flex-1 basis-60 text-sm">
+                <span className="block font-medium">
+                  一次改了 {b.ids.length} 張（{b.orderDates.map(formatMinguoSlash).join("、")} 的單）
+                </span>
+                <span className="block text-neutral-700">{b.summary.join("　")}</span>
+                {b.device.startsWith("還原") && (
+                  <span className="block text-xs text-neutral-500">這是一次復原</span>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setNotice(null);
+                  setRestoring(b);
+                }}
+                className="h-10 rounded-full border border-neutral-900 bg-white px-4 text-sm hover:bg-neutral-100"
+              >
+                復原這批
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+    )}
+    {restoring && (
+      <BatchRestoreModal
+        batch={restoring}
+        adminName={adminName}
+        onCancel={() => setRestoring(null)}
+        onDone={(n) => {
+          setRestoring(null);
+          setNotice(`已整批復原 ${n} 張單。`);
+          setReloadKey((k) => k + 1);
+        }}
+      />
+    )}
     <section className="flex flex-col gap-3">
       <h2 className="flex items-center gap-2 text-lg font-semibold">
         {formatMinguoSlash(date)} 被修改過的單
@@ -545,6 +671,7 @@ function RecentChanges({
         </ul>
       )}
     </section>
+    </>
   );
 }
 
@@ -649,6 +776,132 @@ function ConfirmRestoreModal({
             className="h-11 rounded-md bg-neutral-900 px-5 font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
           >
             {busy ? "復原中…" : "確定復原"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface BatchPreview {
+  restored: number;
+  skipped: number;
+  changes: { field: string; from: string | null; to: string | null; count: number }[];
+}
+
+function BatchRestoreModal({
+  batch,
+  adminName,
+  onCancel,
+  onDone,
+}: {
+  batch: Batch;
+  adminName: string;
+  onCancel: () => void;
+  onDone: (restored: number) => void;
+}) {
+  const [preview, setPreview] = useState<BatchPreview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const { data, error } = await adminSupabase.rpc("jhdn_restore_batch", {
+        p_history_ids: batch.ids,
+        p_dry_run: true,
+      });
+      if (cancelled) return;
+      if (error) setError(error.message);
+      else setPreview(data as BatchPreview);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [batch]);
+
+  async function handleConfirm() {
+    setBusy(true);
+    setError(null);
+    const { data, error } = await adminSupabase.rpc("jhdn_restore_batch", {
+      p_history_ids: batch.ids,
+      p_dry_run: false,
+    });
+    if (error) {
+      setError(error.message);
+      setBusy(false);
+      return;
+    }
+    onDone((data as BatchPreview).restored);
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4 pt-16" onClick={onCancel}>
+      <div role="dialog" aria-modal="true" className="flex w-full max-w-xl flex-col gap-5 rounded-xl bg-white p-7 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div>
+          <h2 className="flex items-start gap-2 text-xl font-bold">
+            <span>整批復原 {formatTime(batch.changedAt)} 這次修改？</span>
+            <InfoTip label="整批復原說明" align="right">
+              <span className="block">・只改回這次批次動到的欄位，其他欄位不動。</span>
+              <span className="block">・之後有人手動改過的單會略過，保留手動的值。</span>
+              <span className="block">・會留下「還原（{adminName}）」的紀錄，可以再復原回來。</span>
+            </InfoTip>
+          </h2>
+          <p className="mt-1 text-sm text-neutral-600">
+            {batch.device} 一次改了 {batch.ids.length} 張（{batch.orderDates.map(formatMinguoSlash).join("、")} 的單）
+          </p>
+        </div>
+
+        {error && <p className="rounded-md bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
+        {!preview && !error && <p className="text-neutral-400">計算中…</p>}
+        {preview && (
+          <>
+            {preview.restored === 0 ? (
+              <p className="rounded-md bg-neutral-50 px-4 py-3 text-neutral-600">
+                沒有需要改回的單（可能已經復原過，或之後都被手動改過了）。
+              </p>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-neutral-200">
+                <table className="w-full border-collapse text-left">
+                  <thead className="bg-neutral-50 text-sm text-neutral-600">
+                    <tr>
+                      <th className="px-4 py-2.5 font-medium">欄位</th>
+                      <th className="px-4 py-2.5 font-medium">現在</th>
+                      <th className="px-4 py-2.5 font-medium">改回</th>
+                      <th className="px-4 py-2.5 text-right font-medium">張數</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.changes.map((c, i) => (
+                      <tr key={i} className="border-t border-neutral-100">
+                        <td className="px-4 py-2.5">{FIELD_LABEL[c.field] ?? c.field}</td>
+                        <td className="px-4 py-2.5">{formatValue(c.field, c.from)}</td>
+                        <td className="px-4 py-2.5 font-semibold">{formatValue(c.field, c.to)}</td>
+                        <td className="px-4 py-2.5 text-right">{c.count}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <p className="text-sm text-neutral-700">
+              會改回 <b>{preview.restored}</b> 張
+              {preview.skipped > 0 && `，略過 ${preview.skipped} 張（之後有人手動改過或已經復原）`}。
+            </p>
+          </>
+        )}
+
+        <div className="flex justify-end gap-3">
+          <button type="button" onClick={onCancel} className="h-11 rounded-md border border-neutral-300 px-5 hover:bg-neutral-50">
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={handleConfirm}
+            disabled={busy || !preview || preview.restored === 0}
+            className="h-11 rounded-md bg-neutral-900 px-5 font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
+          >
+            {busy ? "復原中…" : `確定復原 ${preview?.restored ?? ""} 張`}
           </button>
         </div>
       </div>
