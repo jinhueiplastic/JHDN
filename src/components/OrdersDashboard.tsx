@@ -448,6 +448,19 @@ export default function OrdersDashboard() {
     await handleBulkUpdate({ driver_name: name });
   }
 
+  // Every bulk button goes through here (or its own confirm), so selecting a
+  // whole day and clicking the wrong button can't silently rewrite it.
+  async function handleBulkAction(label: string, patch: Partial<OrderInput>) {
+    const count = selectedIds.size;
+    if (count === 0) return;
+    if (
+      count >= BULK_CONFIRM_THRESHOLD &&
+      !confirmBulk(count, `確定要把選取的 ${count} 筆都「${label}」嗎？`)
+    )
+      return;
+    await handleBulkUpdate(patch);
+  }
+
   async function handleBulkReset() {
     const ids = [...selectedIds];
     if (ids.length === 0) return;
@@ -653,7 +666,7 @@ export default function OrdersDashboard() {
             <button
               type="button"
               onClick={() =>
-                void handleBulkUpdate({ status: "unreturned", unreturned_date: todayStr() })
+                void handleBulkAction("設為未回單", { status: "unreturned", unreturned_date: todayStr() })
               }
               className="rounded-full border border-neutral-300 px-3 py-1 text-sm hover:bg-white"
             >
@@ -662,7 +675,7 @@ export default function OrdersDashboard() {
             <button
               type="button"
               onClick={() =>
-                void handleBulkUpdate({ status: "returned", unreturned_date: todayStr() })
+                void handleBulkAction("設為已回單", { status: "returned", unreturned_date: todayStr() })
               }
               className="rounded-full border border-neutral-300 px-3 py-1 text-sm hover:bg-white"
             >
@@ -670,7 +683,7 @@ export default function OrdersDashboard() {
             </button>
             <button
               type="button"
-              onClick={() => void handleBulkUpdate({ out_of_county: true })}
+              onClick={() => void handleBulkAction("設為外縣市", { out_of_county: true })}
               className="rounded-full border border-neutral-300 px-3 py-1 text-sm hover:bg-white"
             >
               設為外縣市
@@ -678,7 +691,7 @@ export default function OrdersDashboard() {
             <button
               type="button"
               onClick={() =>
-                void handleBulkUpdate({
+                void handleBulkAction("設為非外縣市", {
                   out_of_county: false,
                   out_of_county_reason: null,
                   out_of_county_count: null,
