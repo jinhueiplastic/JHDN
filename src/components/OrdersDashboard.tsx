@@ -434,6 +434,20 @@ export default function OrdersDashboard() {
     setSelectedIds(new Set());
   }
 
+  // One click on a driver used to apply to every selected row at once, which
+  // is how a whole day got set to one driver by accident (12/7). Small
+  // selections stay one-click; 5+ rows must type the count back first.
+  async function handleBulkDriver(name: string) {
+    const count = selectedIds.size;
+    if (count === 0) return;
+    if (
+      count >= BULK_CONFIRM_THRESHOLD &&
+      !confirmBulk(count, `確定要把選取的 ${count} 筆的司機都改成「${name}」嗎？`)
+    )
+      return;
+    await handleBulkUpdate({ driver_name: name });
+  }
+
   async function handleBulkReset() {
     const ids = [...selectedIds];
     if (ids.length === 0) return;
@@ -628,7 +642,7 @@ export default function OrdersDashboard() {
                 <button
                   type="button"
                   key={d.id}
-                  onClick={() => void handleBulkUpdate({ driver_name: d.name })}
+                  onClick={() => void handleBulkDriver(d.name)}
                   className="rounded-full border border-neutral-300 px-3 py-1 text-sm hover:bg-white"
                 >
                   {d.name}
