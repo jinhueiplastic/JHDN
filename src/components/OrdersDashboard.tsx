@@ -122,9 +122,16 @@ export default function OrdersDashboard() {
   // localStorage only after mount (not in the initial useState) keeps the
   // very first client render matching the server-rendered markup — this
   // effect corrects it a beat later instead of causing a hydration mismatch.
+  //
+  // The address bar (?date=&tab=) wins over localStorage, so a copied link
+  // or the browser's back/forward lands on exactly that day and tab.
   useEffect(() => {
-    const savedDate = localStorage.getItem(DATE_STORAGE_KEY);
-    const savedFilter = localStorage.getItem(FILTER_STORAGE_KEY);
+    const params = new URLSearchParams(window.location.search);
+    const urlDate = params.get("date");
+    const urlTab = params.get("tab");
+    const savedDate =
+      urlDate && /^\d{4}-\d{2}-\d{2}$/.test(urlDate) ? urlDate : localStorage.getItem(DATE_STORAGE_KEY);
+    const savedFilter = urlTab && isValidFilterTab(urlTab) ? urlTab : localStorage.getItem(FILTER_STORAGE_KEY);
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (savedDate) setOrderDate(savedDate);
     if (savedFilter && isValidFilterTab(savedFilter)) {
@@ -143,6 +150,52 @@ export default function OrdersDashboard() {
   useEffect(() => {
     if (hydrated) localStorage.setItem(FILTER_STORAGE_KEY, filter);
   }, [filter, hydrated]);
+
+  // Mirror date + tab into the address bar. Each change the user makes adds
+  // a browser history entry, so「上一頁」steps back to the previous day/tab.
+  // The first sync after load only replaces (no extra entry), and changes
+  // that came *from* back/forward don't push a new one.
+  const urlSyncedRef = useRef(false);
+  const fromPopStateRef = useRef(false);
+  const currentViewRef = useRef({ orderDate, filter });
+  useEffect(() => {
+    currentViewRef.current = { orderDate, filter };
+    if (!hydrated) return;
+    const next = `?date=${orderDate}&tab=${filter}`;
+    if (window.location.search === next) {
+      urlSyncedRef.current = true;
+      fromPopStateRef.current = false;
+      return;
+    }
+    const url = `${window.location.pathname}${next}`;
+    if (!urlSyncedRef.current || fromPopStateRef.current) {
+      window.history.replaceState(window.history.state, "", url);
+    } else {
+      window.history.pushState(window.history.state, "", url);
+    }
+    urlSyncedRef.current = true;
+    fromPopStateRef.current = false;
+  }, [orderDate, filter, hydrated]);
+
+  useEffect(() => {
+    function handlePopState() {
+      const params = new URLSearchParams(window.location.search);
+      const d = params.get("date");
+      const t = params.get("tab");
+      const cur = currentViewRef.current;
+      const dateChanges = !!d && /^\d{4}-\d{2}-\d{2}$/.test(d) && d !== cur.orderDate;
+      const tabChanges = !!t && isValidFilterTab(t) && t !== cur.filter;
+      if (!dateChanges && !tabChanges) return;
+      fromPopStateRef.current = true;
+      if (dateChanges) setOrderDate(d!);
+      if (tabChanges && t && isValidFilterTab(t)) {
+        setFilter(t);
+        if (t === "voided" || t === "everything") setShowMoreTabs(true);
+      }
+    }
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
 
   // 填單價 is a "still needs a number typed in" worklist — freeze which
   // rows belong in it the moment the tab is opened, so fixing a row's
